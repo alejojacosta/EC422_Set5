@@ -67,7 +67,9 @@ kept <- tibble(series = rownames(b), beta = b[, 1]) |>
 
 kept
 nrow(kept)
-#The lasso keeps 19 of the 121 series.
+#The lasso keeps 19 of the 121 series. The signs of the parameters do make sense,
+#UNRATE is not among them (however the first variable used is USTPU which measures
+#employment in trade, transportation and utilities).
 
 origins <- which(fm_u$date >= as.Date("1989-12-01"))
 own <- X[, "UNRATE"]           # this month's change in unemployment, for the AR(1)
@@ -141,7 +143,14 @@ penalized_race <- function(target) {
 
 penalized_race("UNRATE")    # should match your results in 2.4
 penalized_race("HOUST")
-#QUESTION
+#The lasso model outperforms the ridge model in forecasting housing starts. This
+#suggests that the housing starts forecasting problem is a sparce problem, 
+#where only a small number of predictors matter. This is why the ridge model
+#performs so poorly, because it tries to forecast using lots of predictors that
+#don't matter increasing the noise in the model, it also means that the effect
+#of this months housing starts is damped compared to the lasso and AR models which
+#use the full effect of the variable. 
+
 
 ### Trees, Forests, and Boosting
 elec <- vic_elec |>
@@ -259,5 +268,113 @@ elec_accuracy(elec_fc2)
 #improving the boosting model but by less. The quadratic model is not better 
 #than the boosting one, signaling that building better features is more important
 #than using a complex model.
+
+### Forecasting Recessions at Short and Long Horizons
+ids <- c("USREC", "GS10", "TB3MS", "UNRATE")
+rec_raw <- map(ids, \(id) fredr(series_id = id) |>
+                 select(date, value) |>
+                 rename(!!id := value)) |>
+  reduce(inner_join, by = "date")
+write_csv(rec_raw, "data/recession_data.csv")
+
+rec_raw <- read_csv("data/recession_data.csv", show_col_types = FALSE)
+
+rec_race <- function(h) {
+  d <- rec_raw |>
+    mutate(term = GS10 - TB3MS,                    # term spread
+           dunemp = UNRATE - lag(UNRATE, 3),       # 3-month change in unemployment
+           rec_h = lead(USREC, h)) |>              # recession h months later
+    filter(date >= as.Date("1954-01-01"),
+           date <= as.Date("2024-12-01") - months(h))
+  first <- which(d$date == as.Date("1979-12-01"))
+  out <- NULL
+  for (o in first:nrow(d)) {
+    train <- d[1:(o - h), ]                        # outcomes known by month o
+    m_term <- glm(rec_h ~ term, family = binomial, data = train)
+    m_unemp <- glm(rec_h ~ dunemp, family = binomial, data = train)
+    m_both <- glm(rec_h ~ term + dunemp, family = binomial, data = train)
+    m_rf <- ranger(factor(rec_h) ~ term + dunemp, data = train,
+                   probability = TRUE, num.trees = 500)
+    out <- bind_rows(out, tibble(
+      origin = d$date[o],
+      target = d$date[o] + months(h),
+      y = d$rec_h[o],
+      bench = mean(train$rec_h),
+      logit_term = predict(m_term, d[o, ], type = "response"),
+      logit_unemp = predict(m_unemp, d[o, ], type = "response"),
+      logit_both = predict(m_both, d[o, ], type = "response"),
+      forest = predict(m_rf, d[o, ])$predictions[, "1"]))
+  }
+  out
+}
+set.seed(422)
+rec_fc_3 <- rec_race(3)
+set.seed(422)
+rec_fc_12 <- rec_race(12)
+saveRDS(rec_fc_3, "results/rec_fc_3.rds")
+saveRDS(rec_fc_12, "results/rec_fc_12.rds")
+
+score <- function(fc) {
+  fc |> 
+    pivot_longer(bench:forest, names_to = "Model", values_to = "p") |>
+    group_by(Model) |>
+    summarise(Brier = mean((y - p)^2),
+              AUC = as.numeric(auc(y, p, quiet = TRUE)))
+}
+knitr::kable(score(rec_fc_3), digits= 4)
+knitr::kable(score(rec_fc_12), digits= 4)
+
+#At the 3 month horizon the logit model with unemployment as the only predictor
+#has the lowest Brier score and highest AUC (performs the best). At the 12 month
+#horizon the logit model with the term spread predictor has the lowest Brier 
+#score and highest AUC (performs the best). Neither model beats the benchmark
+#at both horizons. In the shorter horizon unemployment is a better indicative
+#of a recession since it captures the current state of the economy, while in the
+#longer run the term spread is better since it better captures future expectations
+#of economic output.
+
+
+#The random forest does worse than the optimal logit models at each horizon. This
+#can be explained by the fact that there hasn't been many recessions in the sample,
+#thus the forest risks overfitting the training sample and not generalizing well 
+#to the test sample. 
+
+rec_fc_3 |>
+  ggplot(aes(target)) +
+  geom_area(aes(y = y), fill = "grey85") +
+  geom_line(aes(y = logit_unemp), color = "#D55E00") +
+  labs(title = "Probability of Recession in Three Months, Logit with Unemployment Change",
+       x = "Month being forecast", y = "Probability") +
+  theme_minimal()
+#The forecasts don't give warning and spike after the recession has begun.This 
+#posses the problem that the model is not able to predict recessions before they 
+#happen, which is not very beneficial for policy makers who need time before the
+#start of a recession to pass the necessary legislation. 
+
+roc_3 <- roc(rec_fc_3$y, rec_fc_3$logit_unemp, quiet = TRUE)
+plot(roc_3, legacy.axes = TRUE)
+
+rec_fc_3 |>
+  mutate(bin = cut(logit_unemp, c(0, 0.1, 0.2, 0.4, 1))) |>
+  group_by(bin) |>
+  summarise(months = n(),
+            avg_forecast = mean(logit_unemp),
+            share_recession = mean(y))
+#The forecasts are well calibrated at the [0,0.1] and (0.1, 0.2] bins, but deviate
+#with forecasts to low at the (0.2, 0.4] bin, and too high at the (0.4,1) bin.
+#Overall the forecasts are well calibrated and the ROC curve shows that the model
+#sits closer to perfect discrimination than random guessing. 
+
+rec_fc_3 |>
+  summarise(TPR = mean(logit_unemp[y == 1] > 0.25),
+            FPR = mean(logit_unemp[y == 0] > 0.25))
+#A TPR of 0.491 means that with a threshold of 25%, the model correctly predicts 
+#a recession correctly 49.1% of the time. A FPR of 0.059 means that with a 
+#threshold of 25%, the model incorrectly predicts a recession 5.9% of the time
+#when a recession did not occur. The manufacturer should lower the threshold
+#since it would increase the TPR (also increases the FPR).
+
+
+
 
 
